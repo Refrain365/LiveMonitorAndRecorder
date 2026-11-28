@@ -99,6 +99,99 @@ def _dy_find_uid(obj):
                 return m.group(1)
     return None
 
+
+def load_douyin_cookie():
+    """读取抖音 Cookie：优先配置文件，其次同目录 dy_cookie.txt。"""
+    try:
+        cfg_path = os.path.join(get_app_directory(), "streamer_monitor_config.json")
+        with open(cfg_path, encoding="utf-8") as fh:
+            cookie = (json.load(fh).get("douyin_cookie") or "").strip()
+        if cookie:
+            return cookie
+    except Exception:
+        pass
+    try:
+        cookie_path = os.path.join(get_app_directory(), "dy_cookie.txt")
+        with open(cookie_path, encoding="utf-8") as fh:
+            lines = [
+                line.strip() for line in fh
+                if line.strip() and not line.lstrip().startswith("#")
+                and not line.strip().startswith("COOKIE_HERE=")
+            ]
+        return "; ".join(lines).strip("; ")
+    except OSError:
+        return ""
+
+
+def _dy_request_json(url, params=None, referer="https://www.douyin.com/", cookie="", timeout=10):
+    """模块级抖音 JSON 请求，带 Cookie。"""
+    headers = {"User-Agent": DY_UA, "Referer": referer}
+    if cookie:
+        headers["Cookie"] = cookie
+    resp = requests.get(url, params=params, headers=headers, timeout=timeout)
+    if resp.status_code != 200:
+        raise RuntimeError(f"HTTP {resp.status_code}")
+    if not (resp.text or "").strip():
+        raise RuntimeError("接口返回空响应（可能被风控/限流）")
+    return resp.json()
+
+
+def fetch_douyin_user_info_api(profile_url, timeout=10):
+    """纯接口补全抖音主播信息：名称/抖音号/sec_uid/uid；失败返回 {}。"""
+    sec_uid = _dy_parse_sec_uid(profile_url)
+    if not sec_uid:
+        return {}
+    cookie = load_douyin_cookie()
+    cache = {}
+    try:
+        with open(DY_UID_CACHE_FILE, encoding="utf-8") as fh:
+            cache = json.load(fh) or {}
+    except Exception:
+        pass
+    cached = cache.get(sec_uid) or {}
+    if cached.get("uid") and (cached.get("nickname") or cached.get("unique_id")):
+        return {
+            "name": cached.get("nickname", ""),
+            "douyin_id": cached.get("unique_id", ""),
+            "sec_uid": sec_uid,
+            "uid": str(cached["uid"]),
+        }
+
+    sources = [
+        (DY_USER_INFO_API, {"sec_uid": sec_uid}),
+        (DY_USER_INFO_BACKUP_API, {"sec_uid": sec_uid}),
+    ]
+    for _attempt in range(2):
+        for api, params in sources:
+            try:
+                data = _dy_request_json(api, params=params, cookie=cookie, timeout=timeout)
+            except Exception:
+                continue
+            user = data.get("user_info") or {}
+            if data.get("status_code") not in (0, None) or not user:
+                continue
+            uid = _dy_find_uid(user) or _dy_find_uid(data)
+            nickname = user.get("nickname") or ""
+            unique_id = user.get("unique_id") or ""
+            if not uid or not (nickname or unique_id):
+                continue
+            found_sec = user.get("sec_uid") or sec_uid
+            cache[sec_uid] = {"uid": uid, "nickname": nickname, "unique_id": unique_id}
+            try:
+                with open(DY_UID_CACHE_FILE, "w", encoding="utf-8") as fh:
+                    json.dump(cache, fh, ensure_ascii=False, indent=2)
+            except OSError:
+                pass
+            return {
+                "name": nickname,
+                "douyin_id": unique_id,
+                "sec_uid": found_sec,
+                "uid": str(uid),
+            }
+        time.sleep(0.5)
+    return {}
+
+
 # ---------------- 系统版本与aria2运行方式初始化 ----------------
 def _detect_windows_major_version():
     try:
@@ -624,6 +717,7 @@ class StreamerDialog(simpledialog.Dialog):
     def __init__(self, parent, title, streamer=None):
         self.streamer = streamer or {}
         self.result = None
+        self.auto_info = None
         super().__init__(parent, title)
 
     def body(self, master):
@@ -657,10 +751,26 @@ class StreamerDialog(simpledialog.Dialog):
 
         return self.name_entry  # 初始焦点
 
+    def _apply_auto_info(self, info):
+        self.auto_info = info
+        if info.get("name"):
+            self.name_entry.delete(0, 'end')
+            self.name_entry.insert(0, info["name"])
+        self.platform_combo.set("抖音")
+        if info.get("sec_uid"):
+            self.id_entry.delete(0, 'end')
+            self.id_entry.insert(0, f"https://www.douyin.com/user/{info['sec_uid']}")
+
     def validate(self):
         name = self.name_entry.get().strip()
         platform = self.platform_combo.get().strip()
         id_val = self.id_entry.get().strip()
+
+        if not name and platform == "抖音" and _dy_parse_sec_uid(id_val):
+            info = fetch_douyin_user_info_api(id_val)
+            if info.get("name") or info.get("douyin_id"):
+                self._apply_auto_info(info)
+                name = self.name_entry.get().strip()
 
         if not name:
             messagebox.showwarning("警告", "请输入主播名称")
@@ -677,13 +787,19 @@ class StreamerDialog(simpledialog.Dialog):
         return True
 
     def apply(self):
-        self.result = {
+        result = dict(self.streamer)
+        result.update({
             "name": self.name_entry.get().strip(),
             "platform": self.platform_combo.get().strip(),
             "id": self.id_entry.get().strip(),
-            "status": self.status_combo.get().strip(),
-            "group": self.group_entry.get().strip() or "默认组"
-        }
+            "status": self.status_combo.get().strip() or "未开播",
+            "group": self.group_entry.get().strip() or "默认组",
+        })
+        if self.auto_info:
+            for key in ("sec_uid", "douyin_id", "douyin_uid", "uid"):
+                if self.auto_info.get(key):
+                    result[key] = self.auto_info[key]
+        self.result = result
 
 
 class GroupDialog(simpledialog.Dialog):
@@ -5058,8 +5174,14 @@ def fetch_douyin_user_info(profile_url, driver=None):
     参数 driver: 可选，传入已存在的 driver 以复用（批量添加时避免反复开关浏览器）；
                 不传则内部创建并自动关闭。
 
-    返回 dict: {"name": 昵称, "douyin_id": 抖音号, "sec_uid": sec_uid}；失败返回 {}
+    返回 dict: {"name": 昵称, "douyin_id": 抖音号, "sec_uid": sec_uid, "uid": 数字uid}；失败返回 {}。
+
+    优先纯接口调用（带 Cookie，无需浏览器）；接口失败时才回退到 EdgeDriver 页面解析。
     """
+    api_info = fetch_douyin_user_info_api(profile_url)
+    if api_info.get("name") or api_info.get("douyin_id"):
+        return api_info
+
     own_driver = driver is None
     try:
         if driver is None:
@@ -11541,6 +11663,7 @@ gitee仓库地址：https://gitee.com/Refrain365/LiveMonitorAndRecorder
                     return
 
         douyin_id = ""
+        douyin_uid = ""
         sec_uid = extract_douyin_sec_uid(streamer_id) if platform == "抖音" else ""
         bili_room_id = ""  # B站直播间ID（输入的是UID，需通过接口自动获取）
         bili_uid = ""
@@ -11556,7 +11679,8 @@ gitee仓库地址：https://gitee.com/Refrain365/LiveMonitorAndRecorder
                     if not name:
                         name = info.get("name", "")
                     # 抖音号始终采用自动获取结果（保证录播可用的正确抖音号）
-                    douyin_id = info.get("douyin_id", "")
+                    douyin_id = info.get("douyin_id", "") or douyin_id
+                    douyin_uid = info.get("uid", "") or douyin_uid
                     # 单主播场景：用完关闭内部创建的 driver
                     driver = info.get("_driver")
                     if driver:
@@ -11603,6 +11727,8 @@ gitee仓库地址：https://gitee.com/Refrain365/LiveMonitorAndRecorder
                     "last_check_time": "未监控", "monitor_enabled": True}
         if douyin_id:
             streamer["douyin_id"] = douyin_id
+        if douyin_uid:
+            streamer["douyin_uid"] = str(douyin_uid)
         if sec_uid:
             streamer["sec_uid"] = sec_uid
         if platform == "哔哩哔哩" and bili_uid:
