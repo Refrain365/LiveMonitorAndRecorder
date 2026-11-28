@@ -20,6 +20,7 @@ import shutil
 import tempfile
 from typing import List, Dict
 import sqlite3
+from urllib.parse import unquote
 
 
 # 获取临时解压目录
@@ -50,6 +51,53 @@ def get_app_directory():
     else:
         # 如果是脚本，使用脚本所在目录
         return os.path.dirname(os.path.abspath(__file__))
+
+
+# ---------------- 抖音直播状态接口（参考 dy_live_status.py） ----------------
+DY_USER_INFO_API = "https://api.amemv.com/web/api/v2/user/info/"
+DY_USER_INFO_BACKUP_API = "https://www.iesdouyin.com/web/api/v2/user/info/"
+DY_LIVE_STATUS_API = "https://live.douyin.com/webcast/distribution/check_user_live_status/"
+DY_UID_CACHE_FILE = os.path.join(get_app_directory(), "dy_uid_cache.json")
+DY_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+
+
+def _dy_parse_sec_uid(value):
+    """从主页链接/ID 中提取 sec_uid。"""
+    m = re.search(r"(MS4w[A-Za-z0-9_\-]+)", str(value or ""))
+    return m.group(1) if m else ""
+
+
+_DY_UID_KEYS = ("uid", "user_id", "author_uid", "owner_uid")
+
+
+def _dy_find_uid(obj):
+    """递归查找接口返回中的数字 uid（字段或字符串里的 uid=数字）。"""
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if key in _DY_UID_KEYS and str(value).isdigit() and 5 <= len(str(value)) <= 20:
+                return str(value)
+            found = _dy_find_uid(value)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for value in obj:
+            found = _dy_find_uid(value)
+            if found:
+                return found
+    elif isinstance(obj, str):
+        text = unquote(obj)
+        for pattern in (
+            r"(?<![A-Za-z_])uid=(\d{5,})",
+            r"(?<![A-Za-z_])user_id[=:](\d{5,})",
+            r"(?<![A-Za-z_])uid[\"']?\s*:\s*[\"']?(\d{5,})",
+        ):
+            m = re.search(pattern, text)
+            if m:
+                return m.group(1)
+    return None
 
 # ---------------- 系统版本与aria2运行方式初始化 ----------------
 def _detect_windows_major_version():
@@ -5865,7 +5913,7 @@ class LiveMonitorApp:
         # 在初始化界面之前检查启动次数并显示开源声明
         if not self.show_opensource_declaration():
             return  # 用户未确认，直接退出程序
-        self.root.title("直播间监控录制助手 v1.0.7.6[抖音和b站][By.bilibili@真理的中点]")
+        self.root.title("直播间监控录制助手 v1.0.7.8[抖音和b站][By.bilibili@真理的中点]")
         self.root.geometry("1010x720")
 
         # ===== 先初始化所有变量 =====
@@ -6153,7 +6201,7 @@ class LiveMonitorApp:
 请用户认准正版渠道：
 github仓库地址：https://github.com/Refrain365/LiveMonitorAndRecorder
 gitee仓库地址：https://gitee.com/Refrain365/LiveMonitorAndRecorder
-1.0.7.6版本正版指定蓝奏云地址：https://wwamm.lanzouv.com/b014x0j3ah 提取码见发行版说明
+1.0.7.8版本正版指定蓝奏云地址：https://wwamm.lanzouv.com/b014x0j3ah 提取码见发行版说明
 首次启动没有此弹窗的，或者是弹窗内容被恶意篡改的，都不是官方发行版！
 开发者不会为使用了非官方发行版的用户承担任何责任。
 本程序作者：bilibili@真理的中点"""
@@ -11938,7 +11986,7 @@ gitee仓库地址：https://gitee.com/Refrain365/LiveMonitorAndRecorder
                         is_live = self.check_bili_live(streamer["id"])
                         time.sleep(random.uniform(1, 3))
                     else:
-                        is_live = self.check_douyin_live(streamer["id"])
+                        is_live = self.check_douyin_live(streamer["id"], streamer=streamer)
                         time.sleep(every_sleep)
 
                     # 无论检查成功与否，都刷新「上次监控时间」并更新表格行，
@@ -12086,49 +12134,150 @@ gitee仓库地址：https://gitee.com/Refrain365/LiveMonitorAndRecorder
         except Exception as e:
             return None, f"enter异常:{type(e).__name__}"
 
-    def check_douyin_live(self, url, timeout=15):
+    def _dy_get_json(self, url, params=None, referer="https://www.douyin.com/", timeout=15):
+        """请求抖音接口并解析 JSON；所有请求头都带上当前 Cookie。"""
+        headers = {"User-Agent": DY_UA, "Referer": referer}
+        cookie = (self.douyin_cookie or "").strip()
+        if cookie:
+            headers["Cookie"] = cookie
+        resp = requests.get(url, params=params, headers=headers, timeout=timeout)
+        if resp.status_code != 200:
+            raise RuntimeError(f"HTTP {resp.status_code}")
+        if not (resp.text or "").strip():
+            raise RuntimeError("接口返回空响应（可能被风控/限流），请检查 Cookie")
+        try:
+            return resp.json()
+        except ValueError as exc:
+            raise RuntimeError(f"接口返回的不是 JSON: {resp.text[:120]!r}") from exc
+
+    def _dy_uid_cache_load(self):
+        try:
+            with open(DY_UID_CACHE_FILE, encoding="utf-8") as fh:
+                return json.load(fh)
+        except Exception:
+            return {}
+
+    def _dy_uid_cache_save(self, cache):
+        try:
+            with open(DY_UID_CACHE_FILE, "w", encoding="utf-8") as fh:
+                json.dump(cache, fh, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def _dy_resolve_uid(self, sec_uid="", douyin_id="", timeout=15):
+        """sec_uid / 抖音号 -> 数字 uid；优先 amemv，iesdouyin 备用，最后读本地缓存。"""
+        cache = self._dy_uid_cache_load()
+        cached = cache.get(sec_uid) if sec_uid else None
+        if cached and cached.get("uid"):
+            return str(cached["uid"])
+
+        sources = []
+        if sec_uid:
+            sources.extend([
+                (DY_USER_INFO_API, {"sec_uid": sec_uid}),
+                (DY_USER_INFO_BACKUP_API, {"sec_uid": sec_uid}),
+            ])
+        if douyin_id:
+            sources.extend([
+                (DY_USER_INFO_API, {"unique_id": douyin_id}),
+                (DY_USER_INFO_BACKUP_API, {"unique_id": douyin_id}),
+            ])
+        if not sources:
+            raise RuntimeError("缺少 sec_uid/抖音号，无法解析数字 uid")
+
+        last_detail = ""
+        for attempt in range(2):
+            for api, params in sources:
+                try:
+                    data = self._dy_get_json(api, params=params, timeout=timeout)
+                except Exception as exc:
+                    last_detail = f"{api} 请求失败: {exc}"
+                    continue
+                user = data.get("user_info") or {}
+                if data.get("status_code") not in (0, None) or not user:
+                    last_detail = f"{api} status_code={data.get('status_code')}, user_info为空"
+                    continue
+                uid = _dy_find_uid(user) or _dy_find_uid(data)
+                if uid:
+                    if sec_uid:
+                        cache[sec_uid] = {
+                            "uid": uid,
+                            "nickname": user.get("nickname", ""),
+                            "unique_id": user.get("unique_id", ""),
+                        }
+                        self._dy_uid_cache_save(cache)
+                    return str(uid)
+                last_detail = f"{api} 未解析出 uid"
+            time.sleep(min(0.6 * (attempt + 1), 2.0))
+
+        if cached and cached.get("uid"):
+            return str(cached["uid"])
+        raise RuntimeError(f"未能解析数字 uid（{last_detail}）")
+
+    def check_douyin_live(self, url, timeout=15, streamer=None):
         """检查抖音直播状态：True=直播中，False=未开播，None=无法判断（保持原状态）。
 
-        判定逻辑与历史版本保持一致（个人主页 / 直播间页通用）：
-        先看页面里的 live_status 字段，否则看是否有「直播中」文案。
-        仅当 id 是纯数字（直播间 web_rid）时才优先走 enter 接口；
-        个人主页的 sec_uid（MS4wLjABAAAA...）走 enter 必为空响应，直接跳过。
+        与 dy_live_status.py 一致：先用用户信息接口解析数字 uid，再通过
+        check_user_live_status 接口查询开播状态；所有请求都带 Cookie。
         """
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            "Cookie": self.douyin_cookie
-        }
+        streamer = streamer or {}
+        sec_uid = streamer.get("sec_uid") or _dy_parse_sec_uid(url)
+        douyin_id = streamer.get("douyin_id") or streamer.get("unique_id") or ""
         web_rid = ""
         try:
-            _tail = (url or "").rstrip("/").split("/")[-1].split("?")[0]
+            _tail = str(url or "").rstrip("/").split("/")[-1].split("?")[0]
             if _tail.isdigit():
                 web_rid = _tail
         except Exception:
             web_rid = ""
 
-        enter_note = "非数字id，跳过enter"
-        if web_rid:
-            status, enter_note = self._fetch_room_status_from_enter(
-                web_rid, headers, timeout=min(timeout, 10))
-            if status is not None:
-                return status
+        headers = {
+            "User-Agent": DY_UA,
+            "Cookie": self.douyin_cookie or "",
+        }
 
         try:
-            res = requests.get(url, headers=headers, timeout=timeout)
-            res.encoding = 'utf-8'
-            text = res.text or ""
-            # 空响应 / HTTP 异常：无法判断，保持原状态（避免误判「未开播」触发下播转码）
-            if res.status_code != 200 or not text.strip():
-                self._log_live_diag(
-                    f"{web_rid or url} 页面异常 HTTP={res.status_code} len={len(text)}；{enter_note}")
-                return None
-            # 与历史版本完全一致：先认 live_status，再认「直播中」
-            m = re.search(r'"live_status":(\d)', text)
-            if m:
-                return m.group(1) == "1"
-            return "直播中" in text
+            uid = self._dy_resolve_uid(sec_uid, douyin_id, timeout=timeout)
+            data = self._dy_get_json(
+                DY_LIVE_STATUS_API,
+                params={
+                    "user_ids": uid,
+                    "aid": "6383",
+                    "distribution_scenes": "254",
+                    "channel": "test",
+                    "device_platform": "webapp",
+                },
+                referer="https://live.douyin.com/",
+                timeout=timeout,
+            )
+            if data.get("status_code") != 0:
+                raise RuntimeError(
+                    f"status_code={data.get('status_code')} msg={data.get('status_msg')}")
+            payload = data.get("data")
+            if isinstance(payload, list):
+                entry = payload[0] if payload else {}
+            elif isinstance(payload, dict):
+                entry = payload
+            else:
+                entry = {}
+            slots = entry.get("user_live") or []
+            if isinstance(slots, dict):
+                item = slots
+            elif isinstance(slots, list):
+                item = slots[0] if slots else {}
+            else:
+                item = {}
+            return int(item.get("live_status", 0) or 0) == 1
         except Exception as e:
-            self._log_live_diag(f"{web_rid or url} 请求异常 {type(e).__name__}；{enter_note}")
+            # 纯数字直播间 id 仍可用 enter 接口兜底；其余情况返回 None 保持原状态
+            note = f"直播状态接口失败: {type(e).__name__}: {e}"
+            if web_rid:
+                status, enter_note = self._fetch_room_status_from_enter(
+                    web_rid, headers, timeout=min(timeout, 10))
+                if status is not None:
+                    return status
+                note += f"；{enter_note}"
+            self._log_live_diag(f"{sec_uid or douyin_id or url} {note}")
             return None
 
     # ------------------ 通知 ------------------
