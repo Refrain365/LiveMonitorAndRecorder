@@ -8672,31 +8672,62 @@ gitee仓库地址：https://gitee.com/Refrain365/LiveMonitorAndRecorder
     QUALITY_ORDER = ["原画", "蓝光", "超清", "高清", "标清"]
 
     def _get_quality_suffix(self, quality, url=""):
-        """画质名 -> 画质代码映射（原画=or4，蓝光=uhd，超清=hd，高清=ld，标清=sd）"""
+        """画质名 -> 文件名后缀代码。
+
+        修复：竖屏直播没有 uhd 档位，最高档 origin 的直链是 _or4.flv，
+        因此有直链时优先按 URL 实际后缀判定（or4/uhd 都认），
+        只有无直链时才用画质名映射，避免竖屏蓝光被误判成 uhd。
+        """
+        if url:
+            u = url.replace("\\u0026", "&").replace("\\/", "/")
+            # 顺序：or4 / uhd / Stage0T000hd / hd / sd / ld
+            if "or4.flv" in u:
+                return "or4"
+            if "uhd.flv" in u:
+                return "uhd"
+            if "hd.flv" in u:
+                return "hd"
+            if "sd.flv" in u:
+                return "sd"
+            if "ld.flv" in u:
+                return "ld"
+            if "md.flv" in u:
+                return "md"
         quality_map = {
             "原画": "or4",
-            "蓝光": "uhd",
+            "蓝光": "uhd",  # 横屏蓝光是 uhd；竖屏由上面的 URL 优先判定为 or4
             "超清": "hd",
-            "高清": "ld",
-            "标清": "sd",
+            "高清": "sd",
+            "标清": "ld",
         }
-        if quality in quality_map:
-            return quality_map[quality]
-        # 兜底：从 URL 后缀推断（与录播脚本模板 get_quality_from_url 一致）
-        if url:
-            if "sd.flv" in url:
-                return "sd"
-            elif "ld.flv" in url:
-                return "ld"
-            elif "md.flv" in url:
-                return "md"
-            elif "or4.flv" in url:
-                return "or4"
-            elif "uhd.flv" in url:
-                return "uhd"
-            elif "hd.flv" in url:
-                return "hd"
-        return "max"
+        return quality_map.get(quality, "max")
+
+    def _load_full_cookie_string(self):
+        """读取最新的完整浏览器 Cookie（douyinliveck.txt）并转成 header 字符串。
+
+        背景：cookie.txt / cookie_uhd.txt 等画质专用 cookie 是登录时一次性生成的，
+        容易过期；实测旧 cookie 请求直播页时，SSR 里会缺失 SD2(高清) 等关键画质，
+        而 douyinliveck.txt 是浏览器完整 cookie jar，刷新后能拿到完整 4 档画质。
+        取流统一优先用完整 cookie jar，缺失时再回退画质专用 cookie。
+        """
+        base_dir = get_app_directory()
+        path = os.path.join(base_dir, "douyinliveck.txt")
+        try:
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8") as f:
+                    arr = json.load(f)
+                if isinstance(arr, list) and arr:
+                    parts = []
+                    for c in arr:
+                        name = c.get("name") if isinstance(c, dict) else None
+                        value = c.get("value") if isinstance(c, dict) else None
+                        if name and value is not None:
+                            parts.append(f"{name}={value}")
+                    if parts:
+                        return "; ".join(parts)
+        except Exception:
+            pass
+        return ""
 
     def _get_quality_cookie(self, quality):
         """根据画质名返回对应画质的录播 cookie 文件内容。
@@ -8812,6 +8843,115 @@ gitee仓库地址：https://gitee.com/Refrain365/LiveMonitorAndRecorder
 
         return self._fetch_stream_urls_via_requests(streamer)
 
+    # 画质名 -> flv_pull_url 键映射（蓝光/超清两档两 orientation 一致）
+    _QUALITY_KEY_MAP = {
+        "蓝光": "FULL_HD1",
+        "超清": "HD1",
+    }
+
+    # URL 后缀 -> 画质名。sd=高清、ld=标清 在横竖屏都成立（与 SD1/SD2 键位无关），
+    # 这是判定高清/标清最可靠的方式；flv_pull_url 的 SD1/SD2 键位会随横竖屏互换。
+    _SUFFIX_QUALITY_MAP = [
+        ("or4.flv", "原画"),
+        ("uhd.flv", "蓝光"),
+        ("Stage0T000hd.flv", "超清"),
+        ("hd.flv", "超清"),
+        ("sd.flv", "高清"),
+        ("ld.flv", "标清"),
+        ("md.flv", "标清"),
+    ]
+
+    def _quality_of_flv_url(self, url):
+        """按 URL 后缀判定画质名（横竖屏通用）。"""
+        if not isinstance(url, str):
+            return ""
+        for suffix, quality in self._SUFFIX_QUALITY_MAP:
+            if suffix in url:
+                return quality
+        return ""
+
+    def _build_quality_result(self, stream_url_obj):
+        """从 stream_url 对象（含 flv_pull_url / live_core_sdk_data.pull_data）构建各画质直链 dict。
+
+        修复：高清/标清不再依赖 SD1/SD2 键位（竖屏下二者互换），改为按 URL 后缀
+        （_sd=高清 / _ld=标清）判定，横屏竖屏均正确。
+        """
+        result = {}
+        try:
+            flv_pull = stream_url_obj.get("flv_pull_url", {}) or {}
+            # 先按固定键位取蓝光/超清（两 orientation 一致）
+            for quality, key in self._QUALITY_KEY_MAP.items():
+                url = flv_pull.get(key, "")
+                if isinstance(url, str) and url:
+                    result[quality] = url.replace("\\u0026", "&")
+            # 高清/标清按 URL 后缀判定，兼容 SD1/SD2 键位互换
+            for url in flv_pull.values():
+                q = self._quality_of_flv_url(url)
+                if q and q not in result:
+                    result[q] = url.replace("\\u0026", "&")
+
+            pull_data = (stream_url_obj.get("live_core_sdk_data", {}) or {}).get("pull_data", {}) or {}
+            stream_data = pull_data.get("stream_data", "")
+            if stream_data and isinstance(stream_data, str):
+                try:
+                    sd = json.loads(stream_data)
+                    if isinstance(sd, str):
+                        sd = json.loads(sd)
+                    origin = (sd.get("data", {}) or {}).get("origin", {}) if isinstance(sd, dict) else {}
+                    main = (origin or {}).get("main", {}) if isinstance(origin, dict) else {}
+                    oflv = main.get("flv", "") if isinstance(main, dict) else ""
+                    if oflv:
+                        result["原画"] = oflv.replace("\\u0026", "&")
+                except Exception:
+                    pass
+
+            if "原画" not in result:
+                # 竖屏下 origin 与 FULL_HD1 相同（都是 or4），用蓝光兜底
+                if "蓝光" in result:
+                    result["原画"] = result["蓝光"]
+                else:
+                    hls = stream_url_obj.get("hls_pull_url", "")
+                    if hls:
+                        result["原画"] = hls.replace("\\u0026", "&")
+        except Exception:
+            pass
+        return result
+
+    def _parse_pace_f_stream_urls(self, page_text):
+        """解析新版抖音直播页的 React Flight 数据（self.__pace_f.push）提取各画质直链。
+
+        新版页面不再有 <script id="RENDER_DATA">，流信息在 self.__pace_f.push([1,"d:[...]"])
+        的 JSON 片段里。这里解码后定位 roomStore.roomInfo.room.stream_url，
+        用权威键映射构建画质 dict。成功返回 dict，失败返回 {}。
+        """
+        try:
+            payloads = re.findall(r'self\.__pace_f\.push\(\[1,\s*"((?:[^"\\]|\\.)*)"\s*\]\)', page_text)
+            if not payloads:
+                return {}
+            for raw in payloads:
+                # 反转义 JS 字符串 -> 内层 JSON 文本（形如 'd:[...]'）
+                try:
+                    inner = json.loads('"' + raw + '"')
+                except Exception:
+                    continue
+                if not isinstance(inner, str) or "stream_url" not in inner:
+                    continue
+                if inner.startswith("d:"):
+                    inner = inner[2:]
+                try:
+                    arr = json.loads(inner)
+                except Exception:
+                    continue
+                # 优先取当前主播房间：roomStore.roomInfo.room.stream_url
+                stream_url_obj = self._recursive_find(arr, "stream_url")
+                if isinstance(stream_url_obj, dict) and stream_url_obj.get("flv_pull_url"):
+                    result = self._build_quality_result(stream_url_obj)
+                    if result:
+                        return result
+        except Exception:
+            pass
+        return {}
+
     def _fetch_stream_urls_via_requests(self, streamer):
         """用 requests 直接获取直播流链接（带对应画质 cookie，无浏览器开销）。
 
@@ -8826,8 +8966,12 @@ gitee仓库地址：https://gitee.com/Refrain365/LiveMonitorAndRecorder
         douyin_id = streamer.get("douyin_id", "")
         quality = streamer.get("record_quality", "原画")
         try:
-            # 使用对应画质的录播 cookie（缺失时回退到 cookie.txt）
+            # 取流统一优先用最新的完整 cookie jar（douyinliveck.txt），
+            # 画质专用 cookie 容易过期导致 SSR 缺失高清等档位；完整 cookie 缺失时再回退。
             quality_cookie = self._get_quality_cookie(quality)
+            full_cookie = self._load_full_cookie_string()
+            if full_cookie:
+                quality_cookie = full_cookie
             if not quality_cookie:
                 # 同一画质的回退提示每小时最多一次，避免每次取流都刷屏
                 self._log_throttled(
@@ -8847,15 +8991,25 @@ gitee仓库地址：https://gitee.com/Refrain365/LiveMonitorAndRecorder
             resp.encoding = 'utf-8'
             page_text = resp.text
 
-            # 检查 RENDER_DATA 是否存在（放宽匹配：单双引号、属性顺序）
+            result = {}
+
+            # 策略1(新)：解析 React Flight（self.__pace_f.push）SSR 数据。
+            # 抖音新版页面已移除 <script id="RENDER_DATA">，流信息改在 __pace_f 里；
+            # 这是最权威的来源，优先使用，可同时覆盖横屏/竖屏。
+            try:
+                pace_result = self._parse_pace_f_stream_urls(page_text)
+                if pace_result:
+                    result.update(pace_result)
+            except Exception:
+                pass
+
+            # 检查 RENDER_DATA 是否存在（放宽匹配：单双引号、属性顺序）——旧版页面兼容
             render_data_match = re.search(r'id=["\']RENDER_DATA["\'][^>]*>(.*?)</script>', page_text, re.DOTALL)
             if not render_data_match:
                 render_data_match = re.search(r'RENDER_DATA["\'][^>]*>(.*?)</script>', page_text, re.DOTALL)
 
-            result = {}
-
-            # 策略1a：从 RENDER_DATA（URL编码的JSON）里提取流链接
-            if render_data_match:
+            # 策略1a：从 RENDER_DATA（URL编码的JSON）里提取流链接（旧版页面兜底）
+            if render_data_match and not result:
                 from urllib.parse import unquote
                 raw_render = render_data_match.group(1)
                 decoded = unquote(raw_render)
@@ -8873,11 +9027,16 @@ gitee仓库地址：https://gitee.com/Refrain365/LiveMonitorAndRecorder
                     # 递归搜索 flv_pull_url
                     flv_pull = self._recursive_find(render_data, "flv_pull_url")
                     if flv_pull and isinstance(flv_pull, dict):
-                        quality_key_map = {"蓝光": "FULL_HD1", "超清": "HD1", "高清": "SD1", "标清": "SD2"}
+                        # 蓝光/超清按固定键位；高清/标清按 URL 后缀判定（兼容横竖屏 SD1/SD2 互换）
+                        quality_key_map = self._QUALITY_KEY_MAP
                         for quality, key in quality_key_map.items():
                             url = flv_pull.get(key, "")
                             if url:
                                 result[quality] = url.replace("\\u0026", "&") if isinstance(url, str) else url
+                        for url in flv_pull.values():
+                            q = self._quality_of_flv_url(url)
+                            if q and q not in result:
+                                result[q] = url.replace("\\u0026", "&")
                     # 搜索 stream_data（原画在里面）
                     stream_data = self._recursive_find(render_data, "stream_data")
                     if stream_data and isinstance(stream_data, str):
@@ -8908,20 +9067,24 @@ gitee仓库地址：https://gitee.com/Refrain365/LiveMonitorAndRecorder
                         pass
 
             # 策略1b：按 URL 后缀匹配各画质 flv 链接（URL 里 \u0026 含反斜杠，不能用 [^"\\] 排除反斜杠）
+            # 修复：兼容竖屏命名。竖屏 _or4=原画/蓝光、_Stage0T000hd=超清、_sd=高清(540x952)、_ld=标清(480x847)
+            # 旧代码把 _ld 当高清、_sd 当标清，且只认 _uhd/_hd，竖屏下这两档 0 命中。
             if not result:
-                # 各画质 URL 后缀固定：蓝光=_uhd.flv，超清=_hd.flv，高清=_ld.flv，标清=_sd.flv，原画=_or4.flv
                 quality_suffix_map = {
-                    "蓝光": "_uhd.flv",
-                    "超清": "_hd.flv",
-                    "高清": "_ld.flv",
-                    "标清": "_sd.flv",
+                    "蓝光": ["_or4.flv", "_uhd.flv"],
+                    "超清": ["_Stage0T000hd.flv", "_hd.flv"],
+                    "高清": ["_sd.flv"],
+                    "标清": ["_ld.flv"],
                 }
                 all_flv = re.findall(r'http[^"]*?\.flv[^"]*?(?=\\?"|\s|$)', page_text)
 
-                for quality, suffix in quality_suffix_map.items():
-                    for flv_url in all_flv:
-                        if suffix in flv_url:
-                            result[quality] = flv_url.replace("\\u0026", "&").rstrip("\\")
+                for quality, suffixes in quality_suffix_map.items():
+                    for suffix in suffixes:
+                        for flv_url in all_flv:
+                            if suffix in flv_url:
+                                result[quality] = flv_url.replace("\\u0026", "&").rstrip("\\")
+                                break
+                        if quality in result:
                             break
 
                 # 原画：_or4.flv 或无后缀的 stream-xxx.flv
@@ -9042,7 +9205,8 @@ gitee仓库地址：https://gitee.com/Refrain365/LiveMonitorAndRecorder
     def _parse_stream_urls(self, resp_body):
         """解析 enter 接口响应，提取各画质 flv 链接。
 
-        画质映射：原画=stream_data.origin.main.flv；蓝光=FULL_HD1；超清=HD1；高清=SD1；标清=SD2
+        画质映射：原画=stream_data.origin.main.flv；蓝光=FULL_HD1；超清=HD1；高清=SD2；标清=SD1
+        （修复：高清/标清的 flv_pull_url 键在竖屏下与横屏相反，写法以权威键映射为准）
         """
         result = {}
         try:
@@ -9059,17 +9223,16 @@ gitee仓库地址：https://gitee.com/Refrain365/LiveMonitorAndRecorder
             stream_url = room_data.get("stream_url", {})
             flv_pull = stream_url.get("flv_pull_url", {})
 
-            # 蓝光 FULL_HD1、超清 HD1、高清 SD1、标清 SD2
-            quality_key_map = {
-                "蓝光": "FULL_HD1",
-                "超清": "HD1",
-                "高清": "SD1",
-                "标清": "SD2",
-            }
+            # 蓝光/超清按固定键位；高清/标清按 URL 后缀判定（兼容横竖屏 SD1/SD2 互换）
+            quality_key_map = self._QUALITY_KEY_MAP
             for quality, key in quality_key_map.items():
                 url = flv_pull.get(key, "")
                 if url:
                     result[quality] = url.replace("\\u0026", "&")
+            for url in flv_pull.values():
+                q = self._quality_of_flv_url(url)
+                if q and q not in result:
+                    result[q] = url.replace("\\u0026", "&")
 
             # 原画：从 stream_data 字符串解析 origin.main.flv
             # 注意：stream_data 在 pull_data 下，与 options 同级（不是 options 里）
